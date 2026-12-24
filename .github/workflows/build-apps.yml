@@ -95,20 +95,23 @@ jobs:
           GH_TOKEN: '${{ github.token }}'
         run: |
           tag="v1.0-build-${{ github.run_number }}"
+          cat <<'EOF' > release-notes.md
+          Built for **iPhone 17 Pro Max (iOS)** + **Windows 11 Pro (RTX 5070 / Ryzen 9 9900X3D)** + **OBS Studio**.
+
+          ### Included Artifacts
+          - `ScreenShareReceiver-windows-x64.zip` - Portable Windows 11 receiver (`.exe` + FFmpeg DLLs)
+          - `ScreenShare-unsigned.ipa` - Unsigned iOS app + ReplayKit Broadcast Extension (install with **Sideloadly**, **AltStore**, or **SideStore** using your free Apple ID)
+
+          ### Key Features
+          - **Zero-copy D3D11VA hardware decode** (HEVC / H.264) + `ALLOW_TEARING` swapchain
+          - **Wired USB-C plug-and-play** via Apple `usbmuxd` (install Apple Devices app on Win 11 - charges phone, zero Wi-Fi needed)
+          - **Wi-Fi / LAN auto-discovery** (Bonjour `_screenshare._tcp` + UDP beacon fallback)
+          - **Low-latency audio** (Game/App Audio + optional Microphone via WASAPI)
+          - **Multi-device mirroring** (up to 4 iPhones in grid or focus mode)
+          - **OBS Clean Mode** (`F8`), **Stats HUD** (`F10`), **Crash-safe MKV Recording** (`F9`), **Full-res PNG Screenshot** (`F12`)
+          - **Live Settings Panel** (`S` / `Tab` / Right-click) controlling codec, resolution, bitrate (5-80 Mbps), FPS, color range, audio & optional LAN approval/PIN
+          EOF
           gh release create "$tag" --repo "${{ github.repository }}" --target "${{ github.sha }}" \
             --title "ScreenShare Pro v1.0 (build ${{ github.run_number }})" \
-            --notes "Built for **iPhone 17 Pro Max (iOS)** + **Windows 11 Pro (RTX 5070 / Ryzen 9 9900X3D)** + **OBS Studio**.
-
-### Included Artifacts
-- \`ScreenShareReceiver-windows-x64.zip\` — Portable Windows 11 receiver (\`.exe\` + FFmpeg DLLs)
-- \`ScreenShare-unsigned.ipa\` — Unsigned iOS app + ReplayKit Broadcast Extension (install with **Sideloadly**, **AltStore**, or **SideStore** using your free Apple ID)
-
-### Key Features
-- **Zero-copy D3D11VA hardware decode** (HEVC / H.264) + \`ALLOW_TEARING\` swapchain
-- **Wired USB-C plug-and-play** via Apple \`usbmuxd\` (install Apple Devices app on Win 11 — charges phone, zero Wi-Fi needed)
-- **Wi-Fi / LAN auto-discovery** (Bonjour \`_screenshare._tcp\` + UDP beacon fallback)
-- **Low-latency audio** (Game/App Audio + optional Microphone via WASAPI)
-- **Multi-device mirroring** (up to 4 iPhones in grid or focus mode)
-- **OBS Clean Mode** (\`F8\`), **Stats HUD** (\`F10\`), **Crash-safe MKV Recording** (\`F9\`), **Full-res PNG Screenshot** (\`F12\`)
-- **Live Settings Panel** (\`S\` / \`Tab\` / Right-click) controlling codec, resolution, bitrate (5–80 Mbps), FPS, color range, audio & optional LAN approval/PIN" \
+            --notes-file release-notes.md \
             windows/ScreenShareReceiver-windows-x64.zip ios/ScreenShare-unsigned.ipa

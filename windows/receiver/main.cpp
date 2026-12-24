@@ -315,8 +315,9 @@ void Session::startThreads() {
 
       uint64_t t0 = nowNs();
       std::string shotPath;
+      bool nk = needKey.load(), rk = requestKey.load();
       if (dec.decode(it.data.data(), it.data.size(), surface, curMatrix, curFull,
-                     wantScreenshot, shotPath, needKey, requestKey)) {
+                     wantScreenshot, shotPath, nk, rk)) {
         decodeNsSum += nowNs() - t0;
         decodeCount++;
         frames++;
@@ -324,6 +325,8 @@ void Session::startThreads() {
         if (!shotPath.empty()) setNotice("Screenshot saved: " + shotPath);
         if (gWnd) PostMessage(gWnd, WM_APP, 0, 0);
       }
+      if (nk) needKey = true;
+      if (rk) requestKey = true;
     }
     recorder.close();
     recording = false;
@@ -997,7 +1000,7 @@ static LRESULT CALLBACK hudProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 enum : int {
   IDC_CODEC = 101, IDC_RES, IDC_FPS, IDC_BITRATE, IDC_COLOR,
   IDC_APPAUDIO, IDC_MICAUDIO, IDC_MUTE, IDC_VOL,
-  IDC_USB, IDC_LAN, IDC_OBS, IDC_OVERLAY, IDC_TOP, IDC_APPROVAL, IDC_PIN,
+  IDC_USB, IDC_LAN, IDC_OBS, IDC_OVERLAY, IDC_TOP, IDC_APPROVAL, IDC_SS_PIN,
   IDC_APPLY, IDC_CLOSE
 };
 static HWND gCtlCodec, gCtlRes, gCtlFps, gCtlBitrate, gCtlColor;
@@ -1151,7 +1154,7 @@ static void showSettingsWindow() {
   SendMessageW(gCtlAppr, BM_SETCHECK, s.requireApproval ? BST_CHECKED : BST_UNCHECKED, 0); y += 34;
 
   mk(L"STATIC", L"LAN Pairing PIN (opt):", 0, 18, y + 3, 170, 22);
-  gCtlPin = mk(L"EDIT", utf8ToWide(s.pin).c_str(), WS_BORDER, 200, y, 185, 24, IDC_PIN); y += 44;
+  gCtlPin = mk(L"EDIT", utf8ToWide(s.pin).c_str(), WS_BORDER, 200, y, 185, 24, IDC_SS_PIN); y += 44;
 
   mk(L"BUTTON", L"Apply & Push to iPhone", BS_DEFPUSHBUTTON, 18, y, 220, 32, IDC_APPLY);
   mk(L"BUTTON", L"Close", 0, 255, y, 130, 32, IDC_CLOSE);

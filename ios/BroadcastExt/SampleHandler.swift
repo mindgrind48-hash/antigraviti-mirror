@@ -542,11 +542,13 @@ class SampleHandler: RPBroadcastSampleHandler {
         invalidateEncoder()
         var s: VTCompressionSession?
         let codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
-        let spec: [CFString: Any] = [
-            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true
-        ]
+        var specDict: [CFString: Any] = [:]
+        if #available(iOS 17.4, *) {
+            specDict[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] = true
+        }
+        let spec: CFDictionary? = specDict.isEmpty ? nil : (specDict as CFDictionary)
         guard VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h), codecType: codec,
-                                         encoderSpecification: spec as CFDictionary, imageBufferAttributes: nil,
+                                         encoderSpecification: spec, imageBufferAttributes: nil,
                                          compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
                                          compressionSessionOut: &s) == noErr, let sess = s else {
             if hevc { makeSession(w, h, hevc: false) }  // fallback to H.264 if HEVC unavailable

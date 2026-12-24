@@ -7,7 +7,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(FFMPEG_DIR "" CACHE PATH "FFmpeg shared dev package (contains include/ and lib/)")
 set(SPOUT2_DIR "" CACHE PATH "Optional leadedge/Spout2 root directory")
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../protocol protocol EXCLUDE_FROM_ALL)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../vcam vcam EXCLUDE_FROM_ALL)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../vcam vcam)
 
 add_executable(ScreenShareReceiver WIN32 main.cpp)
 target_include_directories(ScreenShareReceiver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${FFMPEG_DIR}/include)

@@ -22,6 +22,15 @@
 DEFINE_GUID(CLSID_ScreenShareVCam,
   0x9b43e6a1, 0x4f2c, 0x4d88, 0xa5, 0x17, 0xc3, 0xe1, 0x89, 0xd2, 0x40, 0xb5);
 
+static HRESULT dupWStr(const wchar_t* s, LPWSTR* out) {
+  if (!out) return E_POINTER;
+  size_t n = (wcslen(s) + 1) * sizeof(wchar_t);
+  *out = static_cast<LPWSTR>(CoTaskMemAlloc(n));
+  if (!*out) return E_OUTOFMEMORY;
+  memcpy(*out, s, n);
+  return S_OK;
+}
+
 static const wchar_t* kFilterName = L"ScreenShare Virtual Camera";
 static HINSTANCE gInst = nullptr;
 static std::atomic<long> gDllRefs{0};
@@ -186,7 +195,7 @@ class VCamPin : public IPin, public IAMStreamConfig, public IKsPropertySet {
   }
   STDMETHODIMP QueryPinInfo(PIN_INFO* info) override;
   STDMETHODIMP QueryDirection(PIN_DIRECTION* dir) override { if (!dir) return E_POINTER; *dir = PINDIR_OUTPUT; return S_OK; }
-  STDMETHODIMP QueryId(LPWSTR* id) override { return SHStrDupW(L"Out", id); }
+  STDMETHODIMP QueryId(LPWSTR* id) override { return dupWStr(L"Out", id); }
   STDMETHODIMP QueryAccept(const AM_MEDIA_TYPE* mt) override {
     if (!mt) return E_POINTER;
     return (mt->majortype == MEDIATYPE_Video && mt->subtype == MEDIASUBTYPE_RGB32) ? S_OK : S_FALSE;
@@ -420,7 +429,7 @@ class VCamFilter : public IBaseFilter {
     if (n) StringCchCopyW(name_, MAX_FILTER_NAME, n);
     return S_OK;
   }
-  STDMETHODIMP QueryVendorInfo(LPWSTR* s) override { return SHStrDupW(L"ScreenShare Pro", s); }
+  STDMETHODIMP QueryVendorInfo(LPWSTR* s) override { return dupWStr(L"ScreenShare Pro", s); }
  private:
   std::atomic<ULONG> ref_{1};
   FILTER_STATE state_ = State_Stopped;

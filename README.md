@@ -1,22 +1,24 @@
-# ScreenShare Pro v1.0 (`antigraviti-mirror`)
+# ScreenShare Pro v2.0 (`antigraviti-mirror`)
 
-Ultra-low-latency iPhone → Windows 11 screen & audio mirroring designed for **iPhone 17 Pro Max**, **Windows 11 Pro (RTX 5070 / Ryzen 9 9900X3D)**, and **OBS Studio**.
+All-in-one **iPhone -> Windows 11 & OBS Studio** screen + audio mirroring suite featuring **3 switchable engines**, **all OBS import modes**, **fixed landscape rotation**, and **live-synced toggles in both `.ipa` and `.exe`**.
 
-## Features
-- **Zero-copy D3D11VA hardware decode** (HEVC / H.264) directly into a D3D11 shader renderer (`ALLOW_TEARING` low-latency swapchain, BT.709/BT.601/BT.2020 + Full/Limited range) with seamless software fallback.
-- **Wired USB-C plug-and-play** via Apple's official `usbmuxd` (`127.0.0.1:27015` — Apple Devices / iTunes). Charges phone simultaneously, zero Wi-Fi/hotspot needed, automatic USB-C preference over LAN.
-- **Wi-Fi / LAN auto-discovery** via Bonjour (`_screenshare._tcp`) + UDP beacon (`5006`).
-- **Low-latency stereo audio** (Game/App Audio + optional Microphone, normalized to 48 kHz PCM S16LE) rendered via WASAPI with volume & mute controls.
-- **Multi-device mirroring** (up to 4 simultaneous iPhones in Grid or single Focus view).
-- **OBS Clean Capture Mode (`F8`)** — locks window title to `"ScreenShare OBS"` and hides HUD overlay for zero-overhead WGC Window Capture.
-- **Crash-safe MKV recording (`F9`)** — stream-copy H.264/HEVC video + PCM audio into `Videos\ScreenShare`.
-- **Full-res PNG screenshots (`F12`)** — saved via Windows Imaging Component to `Pictures\ScreenShare`.
-- **Live PC-to-iPhone Settings (`S` / `Tab` / Right-Click)** — switch HEVC/H.264, resolution preset (`Native` / `2560p` / `1920p` / `1280p`), bitrate (`5–80 Mbps`), FPS (`30`/`60`), color range, audio toggles, optional LAN approval prompt, and optional HMAC-SHA256 Pairing PIN.
-- **Free Apple ID friendly unsigned `.ipa`** — install via **Sideloadly**, **AltStore**, or **SideStore**.
+## 3 Switchable Engines
+1. **ScreenShare App (`.ipa` + `.exe`)** — ReplayKit + Apple `usbmuxd` USB-C + Wi-Fi/LAN, Apple Ultra-Low-Latency VideoToolbox (`EnableLowLatencyRateControl`), zero driver conflicts, charges phone while streaming.
+2. **AirPlay 2 (`UxPlay` 4K HEVC)** — Zero IPA needed! 1-click download & launch straight from Settings; cast from Control Center up to **4K HEVC**.
+3. **QuickTime USB Wired (no-app)** — Bypasses ReplayKit's 50 MB / 1920px cap using raw USB bulk streaming (WinUSB/libusb guide built in).
+
+## All OBS Studio Import Modes
+- **Spout2 Zero-Copy GPU Output (`"ScreenShare Pro"`)** — 0% CPU, `<0.05 ms` latency, works even when minimized!
+- **DirectShow Virtual Camera (`"ScreenShare Virtual Camera"`)** — Built-in `ScreenShareVCam.dll` for OBS Video Capture Device, Discord, Zoom, Teams.
+- **Fixed Window Capture** — `ALLOW_TEARING` disabled by default (WGC-safe), **BitBlt-Safe GDI Mode** toggle (works on ALL OBS capture modes!), and **OBS Clean Mode (`F8`)**.
+- **HTTP MJPEG Stream (`http://127.0.0.1:5008/stream`)** — Backup Browser / Media Source feed.
+
+## Extra Pro Features
+- **Fixed 180° landscape rotation** + live `Auto / Invert Landscape 180° / 0° / 90° / 180° / 270°` override + raw `RPVideoSampleOrientationKey` HUD readout
+- **Live-synced toggles in BOTH `.ipa` and `.exe`** (no App Groups needed for free Apple IDs!): Resolution (`Max / 1440p / 1080p / 720p`), FPS (`30 / 60 / 120 Exp`), Latency (`Ultra-Low / Balanced / Smooth`), Bitrate (`5–100 Mbps`), Codec (`HEVC / H.264`), Color Range, App/Mic Audio
+- **CAS-style GPU sharpening**, **Chroma Key Green/Magenta backgrounds**, **Reflector-style rounded bezel**, **independent App/Mic volumes + 0–250 ms lip-sync delay**, **crash-safe MKV recording**, **full-res PNG screenshots**, **multi-device grid (up to 4 iPhones)**, and **optional LAN Approval / Pairing PIN**.
 
 ## Downloads
-Check the latest [GitHub Releases](../../releases) for:
-- `ScreenShareReceiver-windows-x64.zip` (portable `.exe` + FFmpeg DLLs)
-- `ScreenShare-unsigned.ipa` (iOS app + ReplayKit Broadcast Extension)
-
-See [`windows/README.txt`](windows/README.txt) for setup, OBS configuration, and keyboard shortcuts, and [`docs/03-protocol-draft.md`](docs/03-protocol-draft.md) for the wire protocol.
+Grab the latest builds from [GitHub Releases](../../releases):
+- `ScreenSharePro-v2-windows-x64.zip`
+- `ScreenSharePro-v2-unsigned.ipa` (install with Sideloadly / AltStore / SideStore)

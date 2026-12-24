@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.20)
+project(ScreenShareVCam CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+add_library(ScreenShareVCam SHARED ScreenShareVCam.cpp ScreenShareVCam.def)
+target_include_directories(ScreenShareVCam PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(ScreenShareVCam PRIVATE ole32 oleaut32 uuid advapi32 strmiids shlwapi)
+target_compile_definitions(ScreenShareVCam PRIVATE _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MSVC)
+  target_compile_options(ScreenShareVCam PRIVATE /W3 /EHsc)
+endif()

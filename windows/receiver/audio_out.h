@@ -14,14 +14,16 @@
 
 namespace ssr {
 
-// Low-latency WASAPI shared-mode stereo audio renderer (48 kHz).
-// Mixes App (game) audio and Mic audio with independent mute/gain and drift capping (~100 ms max buffer).
+// Low-latency WASAPI shared-mode stereo audio renderer (48 kHz) with independent App/Mic gain
+// and configurable lip-sync delay (0..250 ms) for OBS Studio.
 class AudioOut {
  public:
   std::atomic<bool> mute{false};
-  std::atomic<float> masterGain{1.0f};
+  std::atomic<float> appGain{1.0f};
+  std::atomic<float> micGain{1.0f};
   std::atomic<bool> appEnabled{true};
   std::atomic<bool> micEnabled{false};
+  std::atomic<int> delayMs{0};
   std::atomic<bool> active{false};
 
   ~AudioOut() { stop(); }
@@ -46,7 +48,6 @@ class AudioOut {
 
     std::lock_guard<std::mutex> lk(mu_);
     auto& q = (source == 0) ? appQ_ : micQ_;
-    // Convert to stereo float32 @ 48 kHz (simple fast linear resample if sender rate != 48000)
     const double step = double(sampleRate) / 48000.0;
     size_t outFrames = (sampleRate == 48000) ? frames : size_t(double(frames) / step);
     for (size_t i = 0; i < outFrames; ++i) {
@@ -56,11 +57,10 @@ class AudioOut {
       q.push_back(l);
       q.push_back(r);
     }
-    // Cap latency to ~120 ms (48000 * 0.12 * 2 floats = 11520)
-    constexpr size_t kMaxSamples = 48000 / 1000 * 120 * 2;
-    if (q.size() > kMaxSamples) {
-      size_t drop = q.size() - (kMaxSamples / 2);
-      drop &= ~size_t(1);  // keep L/R aligned
+    const size_t maxSamples = size_t(48000 / 1000 * (120 + std::clamp(delayMs.load(), 0, 250)) * 2);
+    if (q.size() > maxSamples) {
+      size_t drop = q.size() - (maxSamples / 2);
+      drop &= ~size_t(1);
       q.erase(q.begin(), q.begin() + std::ptrdiff_t(drop));
     }
   }
@@ -69,6 +69,7 @@ class AudioOut {
     std::lock_guard<std::mutex> lk(mu_);
     appQ_.clear();
     micQ_.clear();
+    delayLine_.clear();
   }
 
  private:
@@ -101,7 +102,7 @@ class AudioOut {
       wf.nBlockAlign = wf.nChannels * wf.wBitsPerSample / 8;
       wf.nAvgBytesPerSec = wf.nSamplesPerSec * wf.nBlockAlign;
 
-      REFERENCE_TIME dur = 400000;  // 40 ms
+      REFERENCE_TIME dur = 300000;  // 30 ms low-latency buffer
       DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
       if (FAILED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, dur, 0, &wf, nullptr))) {
         Sleep(500);
@@ -110,14 +111,8 @@ class AudioOut {
       UINT32 bufFrames = 0;
       ac->GetBufferSize(&bufFrames);
       Microsoft::WRL::ComPtr<IAudioRenderClient> rc;
-      if (FAILED(ac->GetService(IID_PPV_ARGS(&rc)))) {
-        Sleep(500);
-        continue;
-      }
-      if (FAILED(ac->Start())) {
-        Sleep(500);
-        continue;
-      }
+      if (FAILED(ac->GetService(IID_PPV_ARGS(&rc)))) { Sleep(500); continue; }
+      if (FAILED(ac->Start())) { Sleep(500); continue; }
       active = true;
       bool deviceOk = true;
       while (running_ && deviceOk) {
@@ -129,21 +124,36 @@ class AudioOut {
           if (SUCCEEDED(rc->GetBuffer(avail, &data))) {
             float* out = reinterpret_cast<float*>(data);
             const bool isMute = mute.load();
-            const float gain = isMute ? 0.0f : masterGain.load();
+            const float ag = isMute ? 0.0f : appGain.load();
+            const float mg = isMute ? 0.0f : micGain.load();
+            const size_t targetDelaySamples = size_t(std::clamp(delayMs.load(), 0, 250)) * 48 * 2;
             std::lock_guard<std::mutex> lk(mu_);
             for (UINT32 i = 0; i < avail; ++i) {
               float l = 0, r = 0;
-              if (appQ_.size() >= 2) { l += appQ_.front(); appQ_.pop_front(); r += appQ_.front(); appQ_.pop_front(); }
-              if (micQ_.size() >= 2) { l += micQ_.front(); micQ_.pop_front(); r += micQ_.front(); micQ_.pop_front(); }
-              out[i * 2] = std::clamp(l * gain, -1.0f, 1.0f);
-              out[i * 2 + 1] = std::clamp(r * gain, -1.0f, 1.0f);
+              if (appQ_.size() >= 2) { l += appQ_.front() * ag; appQ_.pop_front(); r += appQ_.front() * ag; appQ_.pop_front(); }
+              if (micQ_.size() >= 2) { l += micQ_.front() * mg; micQ_.pop_front(); r += micQ_.front() * mg; micQ_.pop_front(); }
+              if (targetDelaySamples == 0) {
+                delayLine_.clear();
+                out[i * 2] = std::clamp(l, -1.0f, 1.0f);
+                out[i * 2 + 1] = std::clamp(r, -1.0f, 1.0f);
+              } else {
+                delayLine_.push_back(l);
+                delayLine_.push_back(r);
+                if (delayLine_.size() > targetDelaySamples + 2) {
+                  out[i * 2] = std::clamp(delayLine_.front(), -1.0f, 1.0f); delayLine_.pop_front();
+                  out[i * 2 + 1] = std::clamp(delayLine_.front(), -1.0f, 1.0f); delayLine_.pop_front();
+                } else {
+                  out[i * 2] = 0.0f;
+                  out[i * 2 + 1] = 0.0f;
+                }
+              }
             }
             rc->ReleaseBuffer(avail, 0);
           } else {
             deviceOk = false;
           }
         }
-        Sleep(4);
+        Sleep(3);
       }
       ac->Stop();
       active = false;
@@ -158,6 +168,7 @@ class AudioOut {
   std::mutex mu_;
   std::deque<float> appQ_;
   std::deque<float> micQ_;
+  std::deque<float> delayLine_;
 };
 
 }  // namespace ssr

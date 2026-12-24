@@ -5,11 +5,14 @@ import CoreMedia
 import AVFoundation
 import UIKit
 
-/// Broadcast Upload Extension v1.0 (tuned for iPhone 17 Pro Max + RTX 5070 + OBS).
-/// Transports:
-///   - Wired USB-C: NWListener on TCP 5007 (Windows Receiver connects via Apple usbmuxd — zero Wi-Fi needed!)
-///   - Wi-Fi / LAN: Bonjour (_screenshare._tcp) + UDP beacon (5006) + optional manual IP
-/// Automatically prefers USB-C when plugged in. Strict memory discipline (<50 MB jetsam cap).
+/// Broadcast Upload Extension v2.0 (tuned for iPhone 17 Pro Max + RTX 5070 + OBS).
+/// Features:
+///   - Dual Transport: USB-C usbmuxd (TCP 5007, preferred!) + Wi-Fi/LAN (Bonjour + UDP beacon 5006)
+///   - True Apple Low-Latency VideoToolbox mode (EnableLowLatencyRateControl, zero B-frames)
+///   - Live SetQuality sync from Windows Receiver (and iOS main app via PC TCP 5009!)
+///   - Raw CGImagePropertyOrientation forwarded in VideoConfig header flags for exact rotation telemetry
+///   - Game/App audio + optional Microphone audio normalized to 48 kHz Stereo PCM S16LE
+///   - Strict memory hygiene (<50 MB ReplayKit jetsam cap)
 class SampleHandler: RPBroadcastSampleHandler {
     private let q = DispatchQueue(label: "ss.net", qos: .userInteractive)
     private var browser: NWBrowser?
@@ -21,11 +24,12 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var acked = false
     private var isFinishing = false
 
-    // Negotiated / live-controlled settings (controlled from Windows Receiver SetQuality!)
+    // Live-controlled settings (synced from Windows Receiver via SetQuality)
     private var useHEVC = true
-    private var targetBitrate = 25_000_000
-    private var targetMaxEdge = 0          // 0 = native
+    private var targetBitrate = 35_000_000
+    private var targetMaxEdge = 0
     private var targetFps = 60
+    private var latencyMode = 0       // 0=UltraLow, 1=Balanced, 2=Smooth
     private var enableAppAudio = true
     private var enableMicAudio = false
     private var forceFullRange = false
@@ -49,7 +53,9 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var poolW = 0, poolH = 0
     private var encW = 0, encH = 0
     private var encCodecHEVC = true
+    private var encLowLatency = true
     private var rotation: UInt8 = 0
+    private var rawOri: UInt8 = 1
     private var sentRotation: UInt8 = 255
     private var paramSets = Data()
     private var cachedNalLen: Int32 = 4
@@ -86,24 +92,20 @@ class SampleHandler: RPBroadcastSampleHandler {
         lock.lock()
         if let s = session { VTCompressionSessionInvalidate(s); session = nil }
         if let t = transfer { VTPixelTransferSessionInvalidate(t); transfer = nil }
-        scalePool = nil
-        poolW = 0; poolH = 0
-        encW = 0; encH = 0
-        configSent = false
+        scalePool = nil; poolW = 0; poolH = 0
+        encW = 0; encH = 0; configSent = false
         lock.unlock()
     }
 
     // MARK: - Transports (USB-C preferred + Bonjour + UDP Beacon)
     private func startUsbListener() {
-        let tcp = NWProtocolTCP.Options()
-        tcp.noDelay = true
+        let tcp = NWProtocolTCP.Options(); tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
         params.allowLocalEndpointReuse = true
         guard let port = NWEndpoint.Port(rawValue: SSPorts.usbTcp),
               let listener = try? NWListener(using: params, on: port) else { return }
         listener.newConnectionHandler = { [weak self] incoming in
             guard let self = self else { incoming.cancel(); return }
-            // Prefer USB-C incoming connection: replace any LAN connection cleanly!
             self.adoptConnection(incoming, isUsb: true)
         }
         listener.start(queue: q)
@@ -111,7 +113,6 @@ class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func startLanDiscovery() {
-        // 1) Bonjour (_screenshare._tcp)
         browser?.cancel()
         let b = NWBrowser(for: .bonjour(type: "_screenshare._tcp", domain: nil), using: .tcp)
         b.browseResultsChangedHandler = { [weak self] results, _ in
@@ -121,7 +122,6 @@ class SampleHandler: RPBroadcastSampleHandler {
         b.start(queue: q)
         browser = b
 
-        // 2) UDP Beacon listener (port 5006 — works even when mDNS/Bonjour is blocked by router)
         udpListener?.cancel()
         let udpParams = NWParameters.udp
         udpParams.allowLocalEndpointReuse = true
@@ -145,58 +145,29 @@ class SampleHandler: RPBroadcastSampleHandler {
             u.start(queue: q)
             udpListener = u
         }
-
-        // 3) Optional saved manual PC IP
-        if let savedIp = SharedPrefs.store().string(forKey: SharedPrefs.manualIpKey),
-           !savedIp.trimmingCharacters(in: .whitespaces).isEmpty,
-           let nwPort = NWEndpoint.Port(rawValue: SSPorts.lanTcp) {
-            let ip = savedIp.trimmingCharacters(in: .whitespaces)
-            q.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                guard let self = self, self.conn == nil else { return }
-                self.dialLan(endpoint: .hostPort(host: NWEndpoint.Host(ip), port: nwPort))
-            }
-        }
     }
 
     private func dialLan(endpoint: NWEndpoint) {
         guard conn == nil, !isFinishing else { return }
-        let tcp = NWProtocolTCP.Options()
-        tcp.noDelay = true
-        let c = NWConnection(to: endpoint, using: NWParameters(tls: nil, tcp: tcp))
-        adoptConnection(c, isUsb: false)
+        let tcp = NWProtocolTCP.Options(); tcp.noDelay = true
+        adoptConnection(NWConnection(to: endpoint, using: NWParameters(tls: nil, tcp: tcp)), isUsb: false)
     }
 
     private func adoptConnection(_ c: NWConnection, isUsb: Bool) {
         if let existing = conn {
-            if connIsUsb && !isUsb {
-                // Already on USB-C: ignore new LAN connection
-                c.cancel()
-                return
-            }
+            if connIsUsb && !isUsb { c.cancel(); return }
             existing.cancel()
         }
         reconnectWork?.cancel()
-        conn = c
-        connIsUsb = isUsb
-        authed = false
-        acked = false
-        parser.reset()
-        seqs.removeAll()
-        audioConfigSent.removeAll()
-        lock.lock()
-        pending = 0
-        configSent = false
-        forceKey = true
-        lock.unlock()
+        conn = c; connIsUsb = isUsb; authed = false; acked = false
+        parser.reset(); seqs.removeAll(); audioConfigSent.removeAll()
+        lock.lock(); pending = 0; configSent = false; forceKey = true; lock.unlock()
 
         c.stateUpdateHandler = { [weak self] st in
             guard let self = self, self.conn === c else { return }
             switch st {
-            case .ready:
-                self.sendHello()
-                self.receiveLoop(for: c)
-            case .failed, .cancelled:
-                self.handleDisconnect(c)
+            case .ready: self.sendHello(); self.receiveLoop(for: c)
+            case .failed, .cancelled: self.handleDisconnect(c)
             default: break
             }
         }
@@ -205,13 +176,9 @@ class SampleHandler: RPBroadcastSampleHandler {
 
     private func handleDisconnect(_ c: NWConnection) {
         guard conn === c else { return }
-        conn = nil
-        connIsUsb = false
-        acked = false
-        authed = false
+        conn = nil; connIsUsb = false; acked = false; authed = false
         lock.lock(); pending = 0; configSent = false; forceKey = true; lock.unlock()
         guard !isFinishing else { return }
-        // Retry LAN discovery while USB listener stays active (keep broadcast alive 30 s)
         startLanDiscovery()
         scheduleConnectTimeout(seconds: 30)
     }
@@ -223,7 +190,7 @@ class SampleHandler: RPBroadcastSampleHandler {
             self.finishBroadcastWithError(NSError(
                 domain: "ScreenShare", code: 1,
                 userInfo: [NSLocalizedDescriptionKey:
-                    "No PC found. Open ScreenShare Receiver on Windows 11 (USB-C with Apple Devices, or same Wi-Fi network)."]))
+                    "No PC found. Open ScreenShare Pro v2.0 on Windows 11 (USB-C with Apple Devices, or same Wi-Fi)."]))
         }
         reconnectWork = item
         q.asyncAfter(deadline: .now() + seconds, execute: item)
@@ -232,16 +199,13 @@ class SampleHandler: RPBroadcastSampleHandler {
     // MARK: - Messaging
     private func sendHello() {
         var w = ByteWriter()
-        w.u8(0)            // sender (phone)
-        w.u16(1); w.u16(1) // proto min/max
-        w.u8(3)            // H.264 + HEVC capable
+        w.u8(0); w.u16(1); w.u16(1); w.u8(3)
         let bounds = UIScreen.main.nativeBounds
         w.u16(UInt16(clamping: Int(bounds.width)))
         w.u16(UInt16(clamping: Int(bounds.height)))
         w.u8(60)
         let name = Array(UIDevice.current.name.utf8.prefix(255))
-        w.u8(UInt8(name.count))
-        w.bytes(Data(name))
+        w.u8(UInt8(name.count)); w.bytes(Data(name))
         var flags = HelloFlags.audioCap
         if connIsUsb { flags |= HelloFlags.usbTransport }
         send(.hello, flags: flags, payload: w.data)
@@ -259,9 +223,7 @@ class SampleHandler: RPBroadcastSampleHandler {
             let d = encodeFrame(type: t, seq: s, flags: flags, payload: payload)
             c.send(content: d, completion: .contentProcessed { [weak self] _ in
                 if counted, let self = self {
-                    self.lock.lock()
-                    self.pending = max(0, self.pending - 1)
-                    self.lock.unlock()
+                    self.lock.lock(); self.pending = max(0, self.pending - 1); self.lock.unlock()
                 }
             })
         }
@@ -271,10 +233,8 @@ class SampleHandler: RPBroadcastSampleHandler {
         let sem = DispatchSemaphore(value: 0)
         q.async { [weak self] in
             guard let self = self, let c = self.conn else { sem.signal(); return }
-            let s = self.seqs[t.rawValue] ?? 0
-            self.seqs[t.rawValue] = s &+ 1
-            let d = encodeFrame(type: t, seq: s, payload: payload)
-            c.send(content: d, completion: .contentProcessed { _ in sem.signal() })
+            let s = self.seqs[t.rawValue] ?? 0; self.seqs[t.rawValue] = s &+ 1
+            c.send(content: encodeFrame(type: t, seq: s, payload: payload), completion: .contentProcessed { _ in sem.signal() })
         }
         _ = sem.wait(timeout: .now() + 0.25)
     }
@@ -284,9 +244,7 @@ class SampleHandler: RPBroadcastSampleHandler {
             guard let self = self, self.conn === c else { return }
             if let d = data, !d.isEmpty {
                 self.parser.feed(d)
-                while let m = self.parser.next() {
-                    self.handle(type: m.type, flags: m.flags, payload: m.payload)
-                }
+                while let m = self.parser.next() { self.handle(type: m.type, flags: m.flags, payload: m.payload) }
                 if self.parser.failed { c.cancel(); return }
             }
             if done || err != nil { self.handleDisconnect(c); return }
@@ -309,22 +267,16 @@ class SampleHandler: RPBroadcastSampleHandler {
             } else if stage == AuthStage.result.rawValue {
                 authed = (code == 1)
                 if !authed {
-                    finishBroadcastWithError(NSError(
-                        domain: "ScreenShare", code: 4,
-                        userInfo: [NSLocalizedDescriptionKey: "PC rejected pairing PIN. Check PIN in ScreenShare app or connect via USB-C."]))
+                    finishBroadcastWithError(NSError(domain: "ScreenShare", code: 4,
+                        userInfo: [NSLocalizedDescriptionKey: "PC rejected pairing PIN. Use USB-C or disable PIN on PC."]))
                 }
             }
 
         case MsgType.helloAck.rawValue:
             var r = ByteReader(payload)
-            _ = r.u8()
-            let codec = r.u8()
-            _ = r.u16(); _ = r.u16()
-            let fps = r.u8()
-            let brKbps = r.u32()
+            _ = r.u8(); let codec = r.u8(); _ = r.u16(); _ = r.u16(); let fps = r.u8(); let brKbps = r.u32()
             guard r.ok else { return }
-            authed = true
-            acked = true
+            authed = true; acked = true
             useHEVC = (codec == VideoCodec.hevc.rawValue)
             if fps >= 15 && fps <= 120 { targetFps = Int(fps) }
             if brKbps >= 500 && brKbps <= 120_000 { targetBitrate = Int(brKbps) * 1000 }
@@ -335,9 +287,11 @@ class SampleHandler: RPBroadcastSampleHandler {
             let brKbps = r.u32(); let maxEdge = r.u16(); let fps = r.u8(); let codec = r.u8(); let qf = r.u8()
             guard r.ok else { return }
             let newHEVC = (codec == 0) ? useHEVC : (codec == VideoCodec.hevc.rawValue)
-            let needReset = (newHEVC != useHEVC) || (Int(maxEdge) != targetMaxEdge)
+            let newLat = (qf & QualityFlags.lowLatency) != 0 ? 0 : (qf & QualityFlags.smooth) != 0 ? 2 : 1
+            let needReset = (newHEVC != useHEVC) || (Int(maxEdge) != targetMaxEdge) || ((newLat == 0) != (latencyMode == 0))
             useHEVC = newHEVC
-            targetBitrate = max(1_000_000, min(80_000_000, Int(brKbps) * 1000))
+            latencyMode = newLat
+            targetBitrate = max(1_000_000, min(100_000_000, Int(brKbps) * 1000))
             targetMaxEdge = Int(maxEdge)
             targetFps = max(15, min(120, Int(fps)))
             enableAppAudio = (qf & QualityFlags.appAudio) != 0
@@ -355,8 +309,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         case MsgType.ping.rawValue:
             var r = ByteReader(payload)
             let t1 = r.u64(); let t2 = nowNs()
-            var w = ByteWriter()
-            w.u64(t1); w.u64(t2); w.u64(nowNs())
+            var w = ByteWriter(); w.u64(t1); w.u64(t2); w.u64(nowNs())
             send(.pong, payload: w.data)
 
         case MsgType.requestKeyframe.rawValue:
@@ -383,15 +336,14 @@ class SampleHandler: RPBroadcastSampleHandler {
             let bl = UIDevice.current.batteryLevel
             let bat: UInt8 = bl >= 0 ? UInt8(min(100, Int((bl * 100.0).rounded()))) : 255
             let chg: UInt8 = (UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full) ? 1 : 0
-            var w = ByteWriter()
-            w.u16(avgUs); w.u32(drops); w.u8(therm); w.u8(bat); w.u8(chg)
+            var w = ByteWriter(); w.u16(avgUs); w.u32(drops); w.u8(therm); w.u8(bat); w.u8(chg)
             self.send(.stats, payload: w.data)
         }
         t.resume()
         statsTimer = t
     }
 
-    // MARK: - Sample Buffer Entry
+    // MARK: - Capture Entry
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         autoreleasepool {
             guard acked else { return }
@@ -404,27 +356,19 @@ class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
-    // MARK: - Video Capture & Hardware VideoToolbox Encode
     private func computeTargetSize(srcW: Int, srcH: Int) -> (Int, Int) {
-        let maxEdge = targetMaxEdge
-        if maxEdge <= 0 || max(srcW, srcH) <= maxEdge {
+        if targetMaxEdge <= 0 || max(srcW, srcH) <= targetMaxEdge {
             return (max(2, srcW & ~1), max(2, srcH & ~1))
         }
-        let scale = Double(maxEdge) / Double(max(srcW, srcH))
-        let nw = max(2, Int((Double(srcW) * scale).rounded()) & ~1)
-        let nh = max(2, Int((Double(srcH) * scale).rounded()) & ~1)
-        return (nw, nh)
+        let scale = Double(targetMaxEdge) / Double(max(srcW, srcH))
+        return (max(2, Int((Double(srcW) * scale).rounded()) & ~1),
+                max(2, Int((Double(srcH) * scale).rounded()) & ~1))
     }
 
     private func detectColorFlags(pb: CVPixelBuffer) -> UInt32 {
         var flags: UInt32 = VideoFlags.matrixBT709
-        if forceFullRange {
+        if forceFullRange || CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
             flags |= VideoFlags.fullRange
-        } else {
-            let pf = CVPixelBufferGetPixelFormatType(pb)
-            if pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
-                flags |= VideoFlags.fullRange
-            }
         }
         if let m = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil) as? String {
             if m == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) { flags |= VideoFlags.matrixBT601 }
@@ -435,21 +379,22 @@ class SampleHandler: RPBroadcastSampleHandler {
 
     private func handleVideo(_ sampleBuffer: CMSampleBuffer) {
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-
+        let maxPending = (latencyMode == 0) ? 2 : (latencyMode == 2) ? 6 : 3
         lock.lock()
         let backlog = pending
         let key = forceKey
         lock.unlock()
-        if backlog >= 3 && !key {
+        if backlog >= maxPending && !key {
             lock.lock(); droppedCount &+= 1; lock.unlock()
             return
         }
 
         if let n = CMGetAttachment(sampleBuffer, key: RPVideoSampleOrientationKey as CFString, attachmentModeOut: nil) as? NSNumber {
+            rawOri = UInt8(min(15, n.uint32Value))
             switch CGImagePropertyOrientation(rawValue: n.uint32Value) ?? .up {
-            case .right: rotation = 1
-            case .down: rotation = 2
-            case .left: rotation = 3
+            case .right, .rightMirrored: rotation = 1
+            case .down, .downMirrored: rotation = 2
+            case .left, .leftMirrored: rotation = 3
             default: rotation = 0
             }
         }
@@ -462,8 +407,9 @@ class SampleHandler: RPBroadcastSampleHandler {
             lock.lock(); configSent = false; forceKey = true; lock.unlock()
         }
 
-        if session == nil || outW != encW || outH != encH || encCodecHEVC != useHEVC {
-            makeSession(outW, outH, hevc: useHEVC)
+        let wantLL = (latencyMode == 0)
+        if session == nil || outW != encW || outH != encH || encCodecHEVC != useHEVC || encLowLatency != wantLL {
+            makeSession(outW, outH, hevc: useHEVC, lowLatency: wantLL)
         }
         guard let s = session else { return }
 
@@ -507,42 +453,39 @@ class SampleHandler: RPBroadcastSampleHandler {
                 self.emitVideo(sb, captureNs: capNs, colorFlags: colorFlags)
             }
         }
-        if st != noErr {
-            lock.lock(); pending = max(0, pending - 1); lock.unlock()
-        }
+        if st != noErr { lock.lock(); pending = max(0, pending - 1); lock.unlock() }
     }
 
     private func scaleBuffer(_ src: CVPixelBuffer, width: Int, height: Int) -> CVPixelBuffer? {
         if transfer == nil {
             var t: VTPixelTransferSession?
-            if VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &t) == noErr {
-                transfer = t
-            }
+            if VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &t) == noErr { transfer = t }
         }
         if scalePool == nil || poolW != width || poolH != height {
             scalePool = nil
             let attrs: [CFString: Any] = [
                 kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                kCVPixelBufferWidthKey: width,
-                kCVPixelBufferHeightKey: height,
+                kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
                 kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]
             ]
             CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &scalePool)
-            poolW = width
-            poolH = height
+            poolW = width; poolH = height
         }
         guard let t = transfer, let pool = scalePool else { return nil }
         var dst: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dst) == kCVReturnSuccess, let out = dst else { return nil }
-        guard VTPixelTransferSessionTransferImage(t, from: src, to: out) == noErr else { return nil }
-        return out
+        return VTPixelTransferSessionTransferImage(t, from: src, to: out) == noErr ? out : nil
     }
 
-    private func makeSession(_ w: Int, _ h: Int, hevc: Bool) {
+    private func makeSession(_ w: Int, _ h: Int, hevc: Bool, lowLatency: Bool) {
         invalidateEncoder()
         var s: VTCompressionSession?
         let codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         var specDict: [CFString: Any] = [:]
+        if lowLatency {
+            // Apple official ultra-low-latency VideoToolbox mode (iOS 14.5+): eliminates B-frames & lookahead!
+            specDict[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true
+        }
         if #available(iOS 17.4, *) {
             specDict[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] = true
         }
@@ -551,7 +494,8 @@ class SampleHandler: RPBroadcastSampleHandler {
                                          encoderSpecification: spec, imageBufferAttributes: nil,
                                          compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
                                          compressionSessionOut: &s) == noErr, let sess = s else {
-            if hevc { makeSession(w, h, hevc: false) }  // fallback to H.264 if HEVC unavailable
+            if lowLatency { makeSession(w, h, hevc: hevc, lowLatency: false); return }
+            if hevc { makeSession(w, h, hevc: false, lowLatency: false) }
             return
         }
         func set(_ k: CFString, _ v: CFTypeRef) { VTSessionSetProperty(sess, key: k, value: v) }
@@ -568,7 +512,8 @@ class SampleHandler: RPBroadcastSampleHandler {
         VTCompressionSessionPrepareToEncodeFrames(sess)
 
         lock.lock()
-        session = sess; encW = w; encH = h; encCodecHEVC = hevc; configSent = false; forceKey = true
+        session = sess; encW = w; encH = h; encCodecHEVC = hevc; encLowLatency = lowLatency
+        configSent = false; forceKey = true
         lock.unlock()
     }
 
@@ -579,7 +524,6 @@ class SampleHandler: RPBroadcastSampleHandler {
         if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]], let a = arr.first {
             isKey = !((a[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false)
         }
-
         let isHEVC = encCodecHEVC
         var ps = Data(); var nalLen: Int32 = cachedNalLen; var count = 0
         func getPS(_ i: Int) -> Data? {
@@ -594,24 +538,19 @@ class SampleHandler: RPBroadcastSampleHandler {
         let startCode: [UInt8] = [0, 0, 0, 1]
         if getPS(0) != nil {
             cachedNalLen = nalLen
-            for i in 0..<count {
-                if let d = getPS(i) { ps.append(contentsOf: startCode); ps.append(d) }
-            }
+            for i in 0..<count { if let d = getPS(i) { ps.append(contentsOf: startCode); ps.append(d) } }
         }
         if isKey && !ps.isEmpty { paramSets = ps }
         if !configSent {
-            guard isKey, !paramSets.isEmpty else {
-                lock.lock(); forceKey = true; lock.unlock()
-                return
-            }
+            guard isKey, !paramSets.isEmpty else { lock.lock(); forceKey = true; lock.unlock(); return }
             var w = ByteWriter(capacity: 9 + paramSets.count)
             w.u8(isHEVC ? VideoCodec.hevc.rawValue : VideoCodec.h264.rawValue)
             w.u16(UInt16(encW)); w.u16(UInt16(encH))
             w.u8(UInt8(clamping: targetFps)); w.u8(rotation)
             w.u16(UInt16(min(65535, paramSets.count))); w.bytes(paramSets)
-            send(.videoConfig, flags: colorFlags, payload: w.data)
-            configSent = true
-            sentRotation = rotation
+            let fullFlags = colorFlags | (UInt32(rawOri & 0x0F) << VideoFlags.rawOriShift)
+            send(.videoConfig, flags: fullFlags, payload: w.data)
+            configSent = true; sentRotation = rotation
         }
 
         var total = 0; var ptr: UnsafeMutablePointer<Int8>?
@@ -620,85 +559,66 @@ class SampleHandler: RPBroadcastSampleHandler {
 
         var payload = ByteWriter(capacity: 24 + (isKey ? paramSets.count : 0) + total)
         payload.u64(captureNs); payload.u64(nowNs()); payload.u8(isKey ? 1 : 0)
-        // Access Unit Delimiter NAL
         payload.bytes(Data(isHEVC ? [0, 0, 0, 1, 0x46, 0x01, 0x50] : [0, 0, 0, 1, 0x09, 0xF0]))
         if isKey { payload.bytes(paramSets) }
 
-        var off = 0
-        let nl = Int(max(1, cachedNalLen))
+        var off = 0; let nl = Int(max(1, cachedNalLen))
         while off + nl <= total {
             var len = 0
             for i in 0..<nl { len = (len << 8) | Int(UInt8(bitPattern: base[off + i])) }
             off += nl
             guard len > 0, off + len <= total else { break }
-            payload.bytes(Data(startCode))
-            payload.bytes(base + off, count: len)
-            off += len
+            payload.bytes(Data(startCode)); payload.bytes(base + off, count: len); off += len
         }
         lock.lock(); pending += 1; lock.unlock()
         send(.videoFrame, payload: payload.data, counted: true)
     }
 
-    // MARK: - Audio Capture (Game/App Audio + Microphone -> 48 kHz Stereo PCM S16LE)
+    // MARK: - Audio Capture (48 kHz Stereo PCM S16LE)
     private func handleAudio(_ sb: CMSampleBuffer, source: AudioSource) {
         guard let fd = CMSampleBufferGetFormatDescription(sb),
               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fd) else { return }
         let asbd = asbdPtr.pointee
         let frames = CMSampleBufferGetNumSamples(sb)
         guard frames > 0, asbd.mChannelsPerFrame > 0, asbd.mSampleRate > 0 else { return }
-
         if audioConfigSent[source.rawValue] != true {
-            var w = ByteWriter()
-            w.u8(1)           // PCM S16LE
-            w.u32(48000)      // normalized to 48 kHz
-            w.u8(2)           // stereo
-            w.u8(source.rawValue)
-            send(.audioConfig, payload: w.data)
-            audioConfigSent[source.rawValue] = true
+            var w = ByteWriter(); w.u8(1); w.u32(48000); w.u8(2); w.u8(source.rawValue)
+            send(.audioConfig, payload: w.data); audioConfigSent[source.rawValue] = true
         }
-
         var bufferListSize = 0
         CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sb, bufferListSizeNeededOut: &bufferListSize, bufferListOut: nil,
-            bufferListSize: 0, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
-            flags: 0, blockBufferOut: nil)
+            bufferListSize: 0, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil)
         guard bufferListSize > 0 else { return }
-
         let ablRaw = UnsafeMutableRawPointer.allocate(byteCount: bufferListSize, alignment: MemoryLayout<AudioBufferList>.alignment)
         defer { ablRaw.deallocate() }
         let ablPtr = ablRaw.bindMemory(to: AudioBufferList.self, capacity: 1)
         var block: CMBlockBuffer?
-        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sb, bufferListSizeNeededOut: nil, bufferListOut: ablPtr, bufferListSize: bufferListSize,
             blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
-            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, blockBufferOut: &block)
-        guard status == noErr else { return }
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, blockBufferOut: &block) == noErr else { return }
 
         let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
         let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
         let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
         let isBigEndian = (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0
-        let bits = asbd.mBitsPerChannel
-        let ch = Int(asbd.mChannelsPerFrame)
+        let bits = asbd.mBitsPerChannel; let ch = Int(asbd.mChannelsPerFrame)
         let outFrames = (asbd.mSampleRate == 48000) ? frames : max(1, Int((Double(frames) * 48000.0 / asbd.mSampleRate).rounded()))
 
         @inline(__always)
         func sampleAsFloat(bufIdx: Int, frameIdx: Int, chIdx: Int) -> Float {
             guard bufIdx < abl.count, let mData = abl[bufIdx].mData else { return 0 }
             let byteSize = Int(abl[bufIdx].mDataByteSize)
-            let sampleIdx = isNonInterleaved ? frameIdx : (frameIdx * ch + chIdx)
+            let sIdx = isNonInterleaved ? frameIdx : (frameIdx * ch + chIdx)
             if isFloat && bits == 32 {
-                let off = sampleIdx * 4
-                guard off + 4 <= byteSize else { return 0 }
+                let off = sIdx * 4; guard off + 4 <= byteSize else { return 0 }
                 let raw = mData.load(fromByteOffset: off, as: UInt32.self)
-                let v = isBigEndian ? UInt32(bigEndian: raw) : UInt32(littleEndian: raw)
-                return Float(bitPattern: v)
+                return Float(bitPattern: isBigEndian ? UInt32(bigEndian: raw) : UInt32(littleEndian: raw))
             } else if !isFloat && bits == 16 {
-                let off = sampleIdx * 2
-                guard off + 2 <= byteSize else { return 0 }
+                let off = sIdx * 2; guard off + 2 <= byteSize else { return 0 }
                 let raw = mData.load(fromByteOffset: off, as: Int16.self)
-                let v = isBigEndian ? Int16(bigEndian: raw) : Int16(littleEndian: raw)
-                return Float(v) / 32768.0
+                return Float(isBigEndian ? Int16(bigEndian: raw) : Int16(littleEndian: raw)) / 32768.0
             }
             return 0
         }
@@ -706,21 +626,16 @@ class SampleHandler: RPBroadcastSampleHandler {
         var pcm = Data(capacity: outFrames * 4)
         for i in 0..<outFrames {
             let srcIdx = (asbd.mSampleRate == 48000) ? i : min(frames - 1, Int(Double(i) * asbd.mSampleRate / 48000.0))
-            let lBuf = 0
             let rBuf = (isNonInterleaved && ch >= 2 && abl.count >= 2) ? 1 : 0
-            let l = max(-1.0, min(1.0, sampleAsFloat(bufIdx: lBuf, frameIdx: srcIdx, chIdx: 0)))
+            let l = max(-1.0, min(1.0, sampleAsFloat(bufIdx: 0, frameIdx: srcIdx, chIdx: 0)))
             let r = (ch >= 2) ? max(-1.0, min(1.0, sampleAsFloat(bufIdx: rBuf, frameIdx: srcIdx, chIdx: 1))) : l
-            var li = Int16(l * 32767.0).littleEndian
-            var ri = Int16(r * 32767.0).littleEndian
+            var li = Int16(l * 32767.0).littleEndian; var ri = Int16(r * 32767.0).littleEndian
             withUnsafeBytes(of: &li) { pcm.append(contentsOf: $0) }
             withUnsafeBytes(of: &ri) { pcm.append(contentsOf: $0) }
         }
         guard !pcm.isEmpty else { return }
-
         var w = ByteWriter(capacity: 9 + pcm.count)
-        w.u64(nowNs())
-        w.u8(source.rawValue)
-        w.bytes(pcm)
+        w.u64(nowNs()); w.u8(source.rawValue); w.bytes(pcm)
         send(.audioFrame, payload: w.data)
     }
 }

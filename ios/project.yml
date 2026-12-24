@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "10"
+    MARKETING_VERSION: "2.0.0"
+    CURRENT_PROJECT_VERSION: "20"
 targets:
   ScreenShare:
     type: application
@@ -20,13 +20,13 @@ targets:
     info:
       path: ScreenShare/Info.plist
       properties:
-        CFBundleDisplayName: ScreenShare
+        CFBundleDisplayName: ScreenShare Pro
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        NSLocalNetworkUsageDescription: ScreenShare finds your Windows PC on the local network to mirror your screen and audio.
+        NSLocalNetworkUsageDescription: ScreenShare Pro finds your Windows PC and syncs quality toggles on the local network.
         NSMicrophoneUsageDescription: Optional microphone streaming to your PC alongside screen mirroring.
         NSBonjourServices: [_screenshare._tcp]
     dependencies:

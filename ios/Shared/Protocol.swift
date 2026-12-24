@@ -1,7 +1,7 @@
 import Foundation
 import CryptoKit
 
-// Swift implementation of screen-share protocol v1.1 (bit-for-bit compatible with protocol/include/ss/protocol.h).
+// Swift implementation of screen-share protocol v1.2 (bit-for-bit compatible with protocol/include/ss/protocol.h).
 enum MsgType: UInt8 {
     case hello = 0x01, helloAck = 0x02, auth = 0x03
     case videoConfig = 0x10, videoFrame = 0x11
@@ -24,6 +24,7 @@ enum VideoFlags {
     static let matrixBT709: UInt32 = 0x00
     static let matrixBT601: UInt32 = 0x02
     static let matrixBT2020: UInt32 = 0x04
+    static let rawOriShift: UInt32 = 3
 }
 
 enum QualityFlags {
@@ -31,6 +32,9 @@ enum QualityFlags {
     static let micAudio: UInt8 = 0x02
     static let forceKey: UInt8 = 0x04
     static let fullRange: UInt8 = 0x08
+    static let lowLatency: UInt8 = 0x10
+    static let balanced: UInt8 = 0x20
+    static let smooth: UInt8 = 0x40
 }
 
 enum HelloFlags {
@@ -42,6 +46,7 @@ enum SSPorts {
     static let lanTcp: UInt16 = 5005
     static let udpBeacon: UInt16 = 5006
     static let usbTcp: UInt16 = 5007
+    static let prefsTcp: UInt16 = 5009
 }
 
 struct ByteWriter {
@@ -62,7 +67,6 @@ struct ByteReader {
     var o = 0
     var ok = true
     init(_ d: Data) { data = d }
-    var left: Int { data.count - o }
     mutating func u8() -> UInt8 {
         guard o + 1 <= data.count else { ok = false; return 0 }
         let v = data[data.startIndex + o]; o += 1; return v
@@ -86,18 +90,12 @@ func encodeFrame(type: MsgType, seq: UInt32, flags: UInt32 = 0, payload: Data) -
     return w.data
 }
 
-/// Incremental, validating parser using read-offset compaction (O(N), safe inside 50 MB BroadcastExt).
 final class FrameParser {
     private var buf = Data()
     private var off = 0
     private(set) var failed = false
 
-    func reset() {
-        buf.removeAll(keepingCapacity: false)
-        off = 0
-        failed = false
-    }
-
+    func reset() { buf.removeAll(keepingCapacity: false); off = 0; failed = false }
     func feed(_ d: Data) {
         guard !failed, !d.isEmpty else { return }
         if off > 0 && off >= buf.count / 2 {
@@ -106,7 +104,6 @@ final class FrameParser {
         }
         buf.append(d)
     }
-
     func next() -> (type: UInt8, flags: UInt32, payload: Data)? {
         guard !failed else { return nil }
         let avail = buf.count - off
@@ -118,8 +115,7 @@ final class FrameParser {
         let len = (Int(buf[s + 4]) << 24) | (Int(buf[s + 5]) << 16) | (Int(buf[s + 6]) << 8) | Int(buf[s + 7])
         let flags = (UInt32(buf[s + 12]) << 24) | (UInt32(buf[s + 13]) << 16) | (UInt32(buf[s + 14]) << 8) | UInt32(buf[s + 15])
         if magic != 0x5353 || ver != 1 || !MsgType.isKnown(typ) || len < 0 || len > 16 * 1024 * 1024 {
-            failed = true
-            return nil
+            failed = true; return nil
         }
         guard avail >= 16 + len else { return nil }
         let pStart = s + 16
@@ -132,24 +128,22 @@ final class FrameParser {
 
 func hmacSha256(key: String, message: Data) -> Data {
     let sk = SymmetricKey(data: Data(key.utf8))
-    let mac = HMAC<SHA256>.authenticationCode(for: message, using: sk)
-    return Data(mac)
+    return Data(HMAC<SHA256>.authenticationCode(for: message, using: sk))
 }
 
 func nowNs() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 
-/// Lightweight shared preferences helper (works with or without App Groups on free Apple IDs).
 enum SharedPrefs {
     static let manualIpKey = "manual_pc_ip"
     static let pinKey = "pairing_pin"
-    static let micKey = "enable_mic"
-    static var appGroupId: String {
-        let base = Bundle.main.bundleIdentifier ?? "com.filmybro.screenshare"
-        let trimmed = base.hasSuffix(".broadcast") ? String(base.dropLast(".broadcast".count)) : base
-        return "group.\(trimmed)"
-    }
-    static func store() -> UserDefaults {
-        // Note: On free Apple ID sideloading without App Group entitlement, falls back cleanly to standard.
-        return UserDefaults.standard
-    }
+    static let codecKey = "pref_codec"       // 2=HEVC, 1=H264
+    static let maxEdgeKey = "pref_max_edge"  // 0, 2560, 1920, 1280
+    static let fpsKey = "pref_fps"           // 30, 60, 120
+    static let latencyKey = "pref_latency"   // 0=UltraLow, 1=Balanced, 2=Smooth
+    static let bitrateKey = "pref_bitrate"   // 5..100 Mbps
+    static let colorKey = "pref_color"       // 0=Auto, 1=Full, 2=Limited
+    static let rotModeKey = "pref_rot_mode"  // 0=Auto(Fixed), 1=InvLand, 2..5=0/90/180/270
+    static let appAudioKey = "pref_app_audio"
+    static let micAudioKey = "pref_mic_audio"
+    static func store() -> UserDefaults { UserDefaults.standard }
 }

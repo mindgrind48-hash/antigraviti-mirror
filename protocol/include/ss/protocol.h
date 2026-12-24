@@ -1,6 +1,5 @@
-// Screen-share streaming protocol v1.1 (see docs/03-protocol-draft.md). Portable C++17, no dependencies.
+// Screen-share streaming protocol v1.2 (see docs/03-protocol-draft.md). Portable C++17, no dependencies.
 #pragma once
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -16,6 +15,8 @@ constexpr uint32_t kMaxPayload = 16u * 1024u * 1024u;
 constexpr uint16_t kDefaultTcpPort = 5005;
 constexpr uint16_t kDefaultUdpBeaconPort = 5006;
 constexpr uint16_t kDefaultUsbPort = 5007;
+constexpr uint16_t kDefaultMjpegPort = 5008;
+constexpr uint16_t kDefaultPrefsPort = 5009;
 
 enum class Type : uint8_t {
   Hello = 0x01, HelloAck = 0x02, Auth = 0x03,
@@ -29,6 +30,7 @@ enum class Codec : uint8_t { H264 = 1, HEVC = 2 };
 enum class AudioCodec : uint8_t { PcmS16LE = 1 };
 enum class AudioSource : uint8_t { App = 0, Mic = 1 };
 enum class AuthStage : uint8_t { Challenge = 0, Response = 1, Result = 2 };
+enum class LatencyMode : uint8_t { UltraLow = 0, Balanced = 1, Smooth = 2 };
 
 // VideoConfig frame header flags (backward compatible; default 0 = BT.709 limited range)
 constexpr uint32_t kVideoFlagFullRange = 0x01;
@@ -36,14 +38,19 @@ constexpr uint32_t kVideoFlagMatrixMask = 0x06;  // bits 1..2: 0=BT.709, 1=BT.60
 constexpr uint32_t kVideoMatrixBT709 = 0x00;
 constexpr uint32_t kVideoMatrixBT601 = 0x02;
 constexpr uint32_t kVideoMatrixBT2020 = 0x04;
+constexpr uint32_t kVideoRawOriShift = 3;        // bits 3..6: raw CGImagePropertyOrientation (1..8)
+constexpr uint32_t kVideoRawOriMask = 0x78;
 
 // SetQuality flags
 constexpr uint8_t kQualityAppAudio = 0x01;
 constexpr uint8_t kQualityMicAudio = 0x02;
 constexpr uint8_t kQualityForceKey = 0x04;
 constexpr uint8_t kQualityFullRange = 0x08;
+constexpr uint8_t kQualityLowLatency = 0x10;     // Enable VideoToolbox EnableLowLatencyRateControl
+constexpr uint8_t kQualityBalanced = 0x20;       // Balanced queue/rate control
+constexpr uint8_t kQualitySmooth = 0x40;         // Larger jitter buffer for Wi-Fi
 
-// Hello capability bits stored in maxFps upper? Keep wire-compatible; extra audio cap in frame flags:
+// Hello frame flags
 constexpr uint32_t kHelloFlagAudioCap = 0x01;
 constexpr uint32_t kHelloFlagUsbTransport = 0x02;
 
@@ -62,7 +69,6 @@ inline std::vector<uint8_t> encodeFrame(Type t, uint32_t seq, const std::vector<
   return encodeFrame(t, seq, flags, p.data(), p.size());
 }
 
-// Incremental, validating parser. Once it reports Error it stays in Error (caller must drop the connection).
 class StreamParser {
  public:
   enum class Status { NeedMore, Frame, Error };
@@ -80,14 +86,13 @@ class StreamParser {
   uint32_t last_[256] = {};
 };
 
-// ---- payloads ----
 struct Hello {
-  uint8_t role = 0;          // 0 = sender (phone), 1 = receiver (PC)
+  uint8_t role = 0;
   uint16_t protoMin = 1, protoMax = 1;
-  uint8_t codecMask = 0;     // bit0 H264, bit1 HEVC
+  uint8_t codecMask = 0;
   uint16_t maxW = 0, maxH = 0;
   uint8_t maxFps = 0;
-  std::string name;          // <= 255 bytes
+  std::string name;
 };
 struct HelloAck {
   uint8_t version = 1;
@@ -98,21 +103,21 @@ struct HelloAck {
 };
 struct Auth {
   AuthStage stage = AuthStage::Challenge;
-  uint8_t code = 0;                    // Challenge: 1=pin required; Result: 1=ok, 0=denied
-  std::vector<uint8_t> data;           // Challenge: 32-byte nonce; Response: 32-byte HMAC-SHA256
+  uint8_t code = 0;
+  std::vector<uint8_t> data;
 };
 struct VideoConfig {
   Codec codec = Codec::H264;
   uint16_t width = 0, height = 0;
   uint8_t fps = 0;
   uint8_t rotation = 0;      // 0..3 = 0/90/180/270 degrees
-  std::vector<uint8_t> paramSets;  // Annex B SPS/PPS(/VPS)
+  std::vector<uint8_t> paramSets;
 };
 struct VideoFrame {
-  uint64_t capturePtsNs = 0;  // sender monotonic clock
-  uint64_t sendTimeNs = 0;    // sender monotonic clock at send
+  uint64_t capturePtsNs = 0;
+  uint64_t sendTimeNs = 0;
   bool keyframe = false;
-  std::vector<uint8_t> data;  // one access unit, Annex B
+  std::vector<uint8_t> data;
 };
 struct AudioConfig {
   AudioCodec codec = AudioCodec::PcmS16LE;
@@ -123,26 +128,26 @@ struct AudioConfig {
 struct AudioFrame {
   uint64_t capturePtsNs = 0;
   AudioSource source = AudioSource::App;
-  std::vector<uint8_t> data;  // interleaved PCM S16LE
+  std::vector<uint8_t> data;
 };
 struct Ping { uint64_t t1 = 0; };
 struct Pong { uint64_t t1 = 0, t2 = 0, t3 = 0; };
 struct Stats {
-  uint16_t encodeUs = 0;      // average encode time in microseconds
+  uint16_t encodeUs = 0;
   uint32_t droppedFrames = 0;
-  uint8_t thermalState = 0;   // 0=nominal, 1=fair, 2=serious, 3=critical
-  uint8_t batteryPct = 255;   // 0..100, 255=unknown
-  uint8_t charging = 0;       // 0/1
+  uint8_t thermalState = 0;
+  uint8_t batteryPct = 255;
+  uint8_t charging = 0;
 };
 struct SetQuality {
-  uint32_t bitrateKbps = 25000;
-  uint16_t maxEdge = 0;       // 0=native, else cap longer edge
-  uint8_t fps = 60;           // 30/60(/120)
-  uint8_t codec = 0;          // 0=keep, 1=H264, 2=HEVC
-  uint8_t flags = kQualityAppAudio;
+  uint32_t bitrateKbps = 35000;
+  uint16_t maxEdge = 0;
+  uint8_t fps = 60;
+  uint8_t codec = 0;
+  uint8_t flags = kQualityAppAudio | kQualityLowLatency;
 };
 struct Orientation {
-  uint8_t rotation = 0;       // 0..3
+  uint8_t rotation = 0;
   uint16_t width = 0;
   uint16_t height = 0;
 };

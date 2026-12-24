@@ -1,50 +1,36 @@
-# Streaming protocol — DRAFT v0 (to be finalised in Milestone 2/3)
+# Streaming protocol — v1.1 (implemented in `protocol/` and `ios/Shared/Protocol.swift`)
 
-All integers big-endian. One byte-stream (TCP) carrying length-prefixed frames. Same framing over Wi-Fi and over the usbmuxd USB tunnel.
+All integers big-endian. Single TCP byte-stream carrying length-prefixed frames. Identical framing over Wi-Fi/LAN and over Apple `usbmuxd` USB-C tunnel.
+
+## Ports
+- `TCP 5005`: Windows Receiver listener (Wi-Fi/LAN/USB tethering)
+- `UDP 5006`: Windows Receiver discovery beacon (`SSBEACON1|<port>|<hostname>|<pinRequired>`)
+- `TCP 5007`: iPhone BroadcastExt listener (wired USB-C via Windows `usbmuxd` on `127.0.0.1:27015`)
+- Bonjour: `_screenshare._tcp`
 
 ## Frame header (16 bytes)
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 2 | magic `0x5353` ("SS") |
-| 2 | 1 | version (=1) |
-| 3 | 1 | type (see below) |
-| 4 | 4 | payload length (max 16 MiB; reject larger) |
-| 8 | 4 | sequence number (per type) |
-| 12 | 4 | flags |
+| 2 | 1 | version (`1`) |
+| 3 | 1 | type |
+| 4 | 4 | payload length (max 16 MiB) |
+| 8 | 4 | sequence number (strictly increasing per type, max jump `2^20`) |
+| 12 | 4 | flags (e.g. `VideoConfig` color flags, `Hello` capability/transport flags) |
 
-## Types
-| Type | Name | Payload |
+## Implemented Message Types
+| Type | Name | Description |
 |---|---|---|
-| 0x01 | HELLO | protocol versions, device name, device id, capabilities (codecs, max res/fps, audio) |
-| 0x02 | HELLO_ACK | chosen version/codec/resolution/fps/bitrate |
-| 0x03 | AUTH | pairing proof / session key confirmation |
-| 0x10 | VIDEO_CONFIG | codec (H264=1, HEVC=2), width, height, fps, orientation, parameter sets (SPS/PPS/VPS) |
-| 0x11 | VIDEO_FRAME | u64 capture_pts_ns, u64 send_time_ns, u8 keyframe, NAL data (Annex B or AVCC — fixed in v1) |
-| 0x20 | AUDIO_CONFIG | codec, sample rate, channels, source (app / mic) |
-| 0x21 | AUDIO_FRAME | u64 pts_ns, data |
-| 0x30 | PING / 0x31 PONG | t1,t2,t3 for NTP-style clock offset |
-| 0x40 | STATS | phone-side encode ms, dropped frames, thermal state, battery |
-| 0x50 | REQUEST_KEYFRAME | — |
-| 0x51 | SET_QUALITY | target bitrate, fps, resolution (Windows → phone) |
-| 0x52 | ORIENTATION | rotation change, new dimensions |
-| 0x7F | ERROR / BYE | code, message |
-
-## Handshake
-1. Transport connects (LAN via Bonjour `_screenshare._tcp`, or USB via usbmuxd to fixed phone port).
-2. HELLO ↔ HELLO_ACK negotiate version/codec/res/fps (only values the phone reports as achievable).
-3. AUTH: first time → 6-digit code pairing; later → pinned key mutual auth.
-4. VIDEO_CONFIG, then frames. Receiver may send REQUEST_KEYFRAME/SET_QUALITY.
-
-## Error handling / reconnection
-- Parser rejects: bad magic, unknown version, length > cap, non-monotonic sequence jumps beyond window, truncated payloads.
-- On disconnect: phone keeps capturing 10 s (extension alive) and retries; PC shows "Reconnecting…"; after reconnect a keyframe is forced.
-- Backpressure: if send queue > 2 frames, drop non-key frames and report `dropped`.
-
-
-## v1 decisions fixed during Milestone 2 (implemented in `protocol/`, tested by `protocol/tests`)
-- Video payload is **Annex B** (start codes). The iPhone extension must convert VideoToolbox's AVCC output to Annex B and include SPS/PPS(/VPS) in-band before every keyframe.
-- Every access unit starts with an **AUD NAL** (also used by the test generator to split units).
-- Sequence numbers are **per message type**, start anywhere, must strictly increase, max jump 2^20; violations are a protocol error (connection dropped).
-- Layouts (big-endian): HELLO = role u8, protoMin u16, protoMax u16, codecMask u8, maxW u16, maxH u16, maxFps u8, nameLen u8, name. HELLO_ACK = version u8, codec u8, w u16, h u16, fps u8, bitrateKbps u32. VIDEO_CONFIG = codec u8, w u16, h u16, fps u8, rotation u8 (0-3), psLen u16, Annex B parameter sets. VIDEO_FRAME = capturePts u64, sendTime u64, keyframe u8, access unit. PING = t1 u64. PONG = t1,t2,t3 u64. BYE = code u16, utf-8 message.
-- Either side may listen (USB: phone listens, PC connects via usbmuxd; LAN: either).
-- Not yet implemented: AUTH, AUDIO_*, STATS, SET_QUALITY, ORIENTATION, REQUEST_KEYFRAME handling (sender ignores it for file sources).
+| 0x01 | `HELLO` | role, protoMin/Max, codecMask (bit0 H.264, bit1 HEVC), maxW/maxH/maxFps, device name. Flags: bit0 audioCap, bit1 usbTransport. |
+| 0x02 | `HELLO_ACK` | version, chosen codec, width, height, fps, bitrateKbps. |
+| 0x03 | `AUTH` | Optional HMAC-SHA256 challenge-response pairing PIN (`Challenge=0`, `Response=1`, `Result=2`). |
+| 0x10 | `VIDEO_CONFIG` | codec, width, height, fps, rotation (0..3), Annex B SPS/PPS(/VPS). Flags: bit0 fullRange, bits1..2 matrix (0=BT.709, 1=BT.601, 2=BT.2020). |
+| 0x11 | `VIDEO_FRAME` | capturePtsNs, sendTimeNs, keyframe, Annex B access unit (starts with AUD NAL). |
+| 0x20 | `AUDIO_CONFIG` | codec (1=PCM_S16LE), sampleRate, channels, source (0=app, 1=mic). |
+| 0x21 | `AUDIO_FRAME` | capturePtsNs, source, interleaved PCM S16LE bytes (normalized to 48 kHz stereo). |
+| 0x30 / 0x31 | `PING` / `PONG` | NTP-style clock offset & RTT estimation. |
+| 0x40 | `STATS` | encodeUs, droppedFrames, thermalState (0..3), batteryPct (0..100/255), charging (0/1). |
+| 0x50 | `REQUEST_KEYFRAME` | Immediate IDR request. |
+| 0x51 | `SET_QUALITY` | Live control (PC -> iPhone): bitrateKbps, maxEdge, fps, codec (0=keep,1=H264,2=HEVC), flags (appAudio, micAudio, forceKey, fullRange). |
+| 0x52 | `ORIENTATION` | rotation (0..3), width, height. |
+| 0x7F | `BYE` | code, UTF-8 message. |

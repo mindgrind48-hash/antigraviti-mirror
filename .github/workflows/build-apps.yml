@@ -1,7 +1,7 @@
 name: build-apps
 on:
   push:
-    branches: [release-v0.1]
+    branches: [main, release-v0.1]
     tags: ['v*']
   workflow_dispatch:
 permissions:
@@ -17,27 +17,42 @@ jobs:
           $urls = @(
             'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-shared-7.1.zip',
             'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip')
-          foreach ($u in $urls) { try { Invoke-WebRequest $u -OutFile ff.zip -ErrorAction Stop; Write-Host "got $u"; break } catch { Write-Host "failed $u" } }
+          foreach ($u in $urls) {
+            try {
+              Invoke-WebRequest $u -OutFile ff.zip -ErrorAction Stop
+              Write-Host "Downloaded $u"
+              break
+            } catch {
+              Write-Host "Failed $u"
+            }
+          }
           Expand-Archive ff.zip -DestinationPath ff
           $root = (Get-ChildItem ff -Directory | Select-Object -First 1).FullName
           echo "FFROOT=$root" >> $env:GITHUB_ENV
-      - name: Build protocol tests
-        run: cmake -S protocol -B pbuild && cmake --build pbuild --config Release && ./pbuild/Release/test_protocol.exe
-      - name: Build receiver
+      - name: Build and run protocol unit + fuzz tests
+        run: |
+          cmake -S protocol -B pbuild
+          cmake --build pbuild --config Release
+          ./pbuild/Release/test_protocol.exe
+      - name: Build Windows 11 Receiver
         run: |
           cmake -S windows/receiver -B wbuild -DFFMPEG_DIR="$env:FFROOT"
           cmake --build wbuild --config Release
-      - name: Package
+      - name: Package Windows EXE + DLLs
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist/ScreenShareReceiver | Out-Null
           Copy-Item wbuild/Release/ScreenShareReceiver.exe dist/ScreenShareReceiver/
-          foreach ($p in 'avcodec','avutil','swscale','swresample') { Copy-Item "$env:FFROOT/bin/$p-*.dll" dist/ScreenShareReceiver/ }
+          foreach ($p in 'avcodec','avformat','avutil','swscale','swresample') {
+            Copy-Item "$env:FFROOT/bin/$p-*.dll" dist/ScreenShareReceiver/ -ErrorAction Stop
+          }
           Copy-Item windows/README.txt dist/ScreenShareReceiver/
-          Compress-Archive dist/ScreenShareReceiver/* ScreenShareReceiver-windows-x64.zip
+          Compress-Archive -Path dist/ScreenShareReceiver/* -DestinationPath ScreenShareReceiver-windows-x64.zip -Force
           Get-ChildItem dist/ScreenShareReceiver
       - uses: actions/upload-artifact@v4
-        with: { name: windows, path: ScreenShareReceiver-windows-x64.zip }
+        with:
+          name: windows
+          path: ScreenShareReceiver-windows-x64.zip
 
   ios:
     runs-on: macos-26-intel
@@ -48,36 +63,52 @@ jobs:
           curl -fsSL -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.43.0/xcodegen.zip
           unzip -q xcodegen.zip -d xg
           chmod +x xg/xcodegen/bin/xcodegen
-      - name: Generate project
+      - name: Generate Xcode project
         run: cd ios && ../xg/xcodegen/bin/xcodegen generate --spec project.yml
-      - name: Build (unsigned)
+      - name: Build iOS App + Broadcast Extension (unsigned)
         run: |
           cd ios
           xcodebuild -project ScreenShare.xcodeproj -scheme ScreenShare -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
-      - name: Package IPA
+      - name: Package unsigned IPA
         run: |
           cd ios
           rm -rf Payload && mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/ScreenShare.app Payload/
-          ls Payload/ScreenShare.app/PlugIns
+          ls -la Payload/ScreenShare.app/PlugIns
           zip -qry ScreenShare-unsigned.ipa Payload
-          ls -l ScreenShare-unsigned.ipa
+          ls -lh ScreenShare-unsigned.ipa
       - uses: actions/upload-artifact@v4
-        with: { name: ios, path: ios/ScreenShare-unsigned.ipa }
+        with:
+          name: ios
+          path: ios/ScreenShare-unsigned.ipa
 
   release:
     needs: [windows, ios]
     runs-on: windows-latest
     steps:
       - uses: actions/download-artifact@v4
-      - name: Publish release
+      - name: Publish GitHub Release
         shell: bash
-        env: { GH_TOKEN: '${{ github.token }}' }
+        env:
+          GH_TOKEN: '${{ github.token }}'
         run: |
-          tag="build-${{ github.run_number }}"
-          gh release create "$tag" --repo "${{ github.repository }}" --target "${{ github.sha }}" --prerelease \
-            --title "ScreenShare build ${{ github.run_number }} (untested alpha)" \
-            --notes "Alpha. Wi-Fi/LAN only. NOT yet tested on a real iPhone/PC by the author. The IPA is UNSIGNED: sign/install it with Sideloadly or AltStore using your Apple ID." \
+          tag="v1.0-build-${{ github.run_number }}"
+          gh release create "$tag" --repo "${{ github.repository }}" --target "${{ github.sha }}" \
+            --title "ScreenShare Pro v1.0 (build ${{ github.run_number }})" \
+            --notes "Built for **iPhone 17 Pro Max (iOS)** + **Windows 11 Pro (RTX 5070 / Ryzen 9 9900X3D)** + **OBS Studio**.
+
+### Included Artifacts
+- \`ScreenShareReceiver-windows-x64.zip\` — Portable Windows 11 receiver (\`.exe\` + FFmpeg DLLs)
+- \`ScreenShare-unsigned.ipa\` — Unsigned iOS app + ReplayKit Broadcast Extension (install with **Sideloadly**, **AltStore**, or **SideStore** using your free Apple ID)
+
+### Key Features
+- **Zero-copy D3D11VA hardware decode** (HEVC / H.264) + \`ALLOW_TEARING\` swapchain
+- **Wired USB-C plug-and-play** via Apple \`usbmuxd\` (install Apple Devices app on Win 11 — charges phone, zero Wi-Fi needed)
+- **Wi-Fi / LAN auto-discovery** (Bonjour \`_screenshare._tcp\` + UDP beacon fallback)
+- **Low-latency audio** (Game/App Audio + optional Microphone via WASAPI)
+- **Multi-device mirroring** (up to 4 iPhones in grid or focus mode)
+- **OBS Clean Mode** (\`F8\`), **Stats HUD** (\`F10\`), **Crash-safe MKV Recording** (\`F9\`), **Full-res PNG Screenshot** (\`F12\`)
+- **Live Settings Panel** (\`S\` / \`Tab\` / Right-click) controlling codec, resolution, bitrate (5–80 Mbps), FPS, color range, audio & optional LAN approval/PIN" \
             windows/ScreenShareReceiver-windows-x64.zip ios/ScreenShare-unsigned.ipa

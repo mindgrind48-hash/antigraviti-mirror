@@ -11,7 +11,7 @@ struct W {
   void u16(uint16_t v) { u8(v >> 8); u8(v & 0xFF); }
   void u32(uint32_t v) { u16(v >> 16); u16(v & 0xFFFF); }
   void u64(uint64_t v) { u32(uint32_t(v >> 32)); u32(uint32_t(v)); }
-  void bytes(const uint8_t* p, size_t n) { b.insert(b.end(), p, p + n); }
+  void bytes(const uint8_t* p, size_t n) { if (n) b.insert(b.end(), p, p + n); }
 };
 struct R {
   const std::vector<uint8_t>& b;
@@ -31,6 +31,8 @@ struct R {
   }
 };
 bool validCodec(uint8_t c) { return c == 1 || c == 2; }
+bool validAudioCodec(uint8_t c) { return c == 1; }
+bool validAudioSource(uint8_t s) { return s == 0 || s == 1; }
 }  // namespace
 
 bool isKnownType(uint8_t t) {
@@ -44,6 +46,7 @@ bool isKnownType(uint8_t t) {
 
 std::vector<uint8_t> encodeFrame(Type type, uint32_t seq, uint32_t flags, const uint8_t* p, size_t n) {
   W w;
+  w.b.reserve(kHeaderSize + n);
   w.u16(kMagic); w.u8(kVersion); w.u8(uint8_t(type));
   w.u32(uint32_t(n)); w.u32(seq); w.u32(flags);
   w.bytes(p, n);
@@ -51,7 +54,7 @@ std::vector<uint8_t> encodeFrame(Type type, uint32_t seq, uint32_t flags, const 
 }
 
 void StreamParser::feed(const uint8_t* d, size_t n) {
-  if (failed_) return;
+  if (failed_ || n == 0) return;
   if (off_ > 0 && off_ >= buf_.size() / 2) {  // compact
     buf_.erase(buf_.begin(), buf_.begin() + off_);
     off_ = 0;
@@ -125,11 +128,31 @@ std::optional<HelloAck> decodeHelloAck(const std::vector<uint8_t>& p) {
   return m;
 }
 
+std::vector<uint8_t> encode(const Auth& m) {
+  W w;
+  w.u8(uint8_t(m.stage)); w.u8(m.code);
+  size_t n = std::min<size_t>(m.data.size(), 1024);
+  w.u16(uint16_t(n));
+  w.bytes(m.data.data(), n);
+  return std::move(w.b);
+}
+std::optional<Auth> decodeAuth(const std::vector<uint8_t>& p) {
+  R r{p};
+  Auth m;
+  uint8_t st = r.u8();
+  m.code = r.u8();
+  uint16_t n = r.u16();
+  m.data = r.take(n);
+  if (!r.ok || r.left() != 0 || st > 2 || n > 1024) return std::nullopt;
+  m.stage = AuthStage(st);
+  return m;
+}
+
 std::vector<uint8_t> encode(const VideoConfig& m) {
   W w;
   w.u8(uint8_t(m.codec)); w.u16(m.width); w.u16(m.height); w.u8(m.fps); w.u8(m.rotation);
-  w.u16(uint16_t(m.paramSets.size()));
-  w.bytes(m.paramSets.data(), m.paramSets.size());
+  w.u16(uint16_t(std::min<size_t>(m.paramSets.size(), 65535)));
+  w.bytes(m.paramSets.data(), std::min<size_t>(m.paramSets.size(), 65535));
   return std::move(w.b);
 }
 std::optional<VideoConfig> decodeVideoConfig(const std::vector<uint8_t>& p) {
@@ -146,6 +169,7 @@ std::optional<VideoConfig> decodeVideoConfig(const std::vector<uint8_t>& p) {
 
 std::vector<uint8_t> encode(const VideoFrame& m) {
   W w;
+  w.b.reserve(17 + m.data.size());
   w.u64(m.capturePtsNs); w.u64(m.sendTimeNs); w.u8(m.keyframe ? 1 : 0);
   w.bytes(m.data.data(), m.data.size());
   return std::move(w.b);
@@ -161,6 +185,40 @@ std::optional<VideoFrame> decodeVideoFrame(const std::vector<uint8_t>& p) {
   return m;
 }
 
+std::vector<uint8_t> encode(const AudioConfig& m) {
+  W w;
+  w.u8(uint8_t(m.codec)); w.u32(m.sampleRate); w.u8(m.channels); w.u8(uint8_t(m.source));
+  return std::move(w.b);
+}
+std::optional<AudioConfig> decodeAudioConfig(const std::vector<uint8_t>& p) {
+  R r{p};
+  AudioConfig m;
+  uint8_t c = r.u8(); m.sampleRate = r.u32(); m.channels = r.u8(); uint8_t s = r.u8();
+  if (!r.ok || r.left() != 0 || !validAudioCodec(c) || !validAudioSource(s) ||
+      m.sampleRate < 8000 || m.sampleRate > 192000 || m.channels < 1 || m.channels > 2) return std::nullopt;
+  m.codec = AudioCodec(c);
+  m.source = AudioSource(s);
+  return m;
+}
+
+std::vector<uint8_t> encode(const AudioFrame& m) {
+  W w;
+  w.b.reserve(9 + m.data.size());
+  w.u64(m.capturePtsNs); w.u8(uint8_t(m.source));
+  w.bytes(m.data.data(), m.data.size());
+  return std::move(w.b);
+}
+std::optional<AudioFrame> decodeAudioFrame(const std::vector<uint8_t>& p) {
+  R r{p};
+  AudioFrame m;
+  m.capturePtsNs = r.u64();
+  uint8_t s = r.u8();
+  if (!r.ok || !validAudioSource(s) || r.left() == 0 || (r.left() % 2) != 0) return std::nullopt;
+  m.source = AudioSource(s);
+  m.data = r.take(r.left());
+  return m;
+}
+
 std::vector<uint8_t> encode(const Ping& m) { W w; w.u64(m.t1); return std::move(w.b); }
 std::optional<Ping> decodePing(const std::vector<uint8_t>& p) {
   R r{p}; Ping m; m.t1 = r.u64();
@@ -171,6 +229,46 @@ std::vector<uint8_t> encode(const Pong& m) { W w; w.u64(m.t1); w.u64(m.t2); w.u6
 std::optional<Pong> decodePong(const std::vector<uint8_t>& p) {
   R r{p}; Pong m; m.t1 = r.u64(); m.t2 = r.u64(); m.t3 = r.u64();
   if (!r.ok || r.left() != 0) return std::nullopt;
+  return m;
+}
+
+std::vector<uint8_t> encode(const Stats& m) {
+  W w;
+  w.u16(m.encodeUs); w.u32(m.droppedFrames); w.u8(m.thermalState); w.u8(m.batteryPct); w.u8(m.charging);
+  return std::move(w.b);
+}
+std::optional<Stats> decodeStats(const std::vector<uint8_t>& p) {
+  R r{p}; Stats m;
+  m.encodeUs = r.u16(); m.droppedFrames = r.u32();
+  m.thermalState = r.u8(); m.batteryPct = r.u8(); m.charging = r.u8();
+  if (!r.ok || r.left() != 0 || m.thermalState > 3 || (m.batteryPct > 100 && m.batteryPct != 255) || m.charging > 1)
+    return std::nullopt;
+  return m;
+}
+
+std::vector<uint8_t> encode(const SetQuality& m) {
+  W w;
+  w.u32(m.bitrateKbps); w.u16(m.maxEdge); w.u8(m.fps); w.u8(m.codec); w.u8(m.flags);
+  return std::move(w.b);
+}
+std::optional<SetQuality> decodeSetQuality(const std::vector<uint8_t>& p) {
+  R r{p}; SetQuality m;
+  m.bitrateKbps = r.u32(); m.maxEdge = r.u16(); m.fps = r.u8(); m.codec = r.u8(); m.flags = r.u8();
+  if (!r.ok || r.left() != 0 || m.codec > 2 || m.bitrateKbps < 500 || m.bitrateKbps > 150000 ||
+      m.fps < 1 || m.fps > 240)
+    return std::nullopt;
+  return m;
+}
+
+std::vector<uint8_t> encode(const Orientation& m) {
+  W w;
+  w.u8(m.rotation); w.u16(m.width); w.u16(m.height);
+  return std::move(w.b);
+}
+std::optional<Orientation> decodeOrientation(const std::vector<uint8_t>& p) {
+  R r{p}; Orientation m;
+  m.rotation = r.u8(); m.width = r.u16(); m.height = r.u16();
+  if (!r.ok || r.left() != 0 || m.rotation > 3) return std::nullopt;
   return m;
 }
 

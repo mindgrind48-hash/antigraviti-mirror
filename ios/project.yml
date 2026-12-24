@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "10"
 targets:
   ScreenShare:
     type: application
@@ -22,8 +22,12 @@ targets:
       properties:
         CFBundleDisplayName: ScreenShare
         UILaunchScreen: {}
-        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
-        NSLocalNetworkUsageDescription: ScreenShare finds your PC on the local network to mirror this screen.
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSLocalNetworkUsageDescription: ScreenShare finds your Windows PC on the local network to mirror your screen and audio.
+        NSMicrophoneUsageDescription: Optional microphone streaming to your PC alongside screen mirroring.
         NSBonjourServices: [_screenshare._tcp]
     dependencies:
       - target: BroadcastExt
@@ -40,7 +44,8 @@ targets:
       path: BroadcastExt/Info.plist
       properties:
         CFBundleDisplayName: ScreenShare
-        NSLocalNetworkUsageDescription: ScreenShare sends the screen to your PC on the local network.
+        NSLocalNetworkUsageDescription: ScreenShare streams your screen and audio to your Windows PC.
+        NSMicrophoneUsageDescription: Optional microphone streaming to your PC alongside screen mirroring.
         NSBonjourServices: [_screenshare._tcp]
         NSExtension:
           NSExtensionPointIdentifier: com.apple.broadcast-services-upload
